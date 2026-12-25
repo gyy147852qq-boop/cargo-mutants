@@ -104,6 +104,14 @@ Equality operators are not currently replaced with comparisons like `<` or `<=`
 because they are
 too prone to generate false positives, for example when unsigned integers are compared to 0.
 
+The `&&` in a `let` chain, such as `if let Some(x) = a && b`, is not replaced
+with `||`, because `||` is not allowed in a let chain.
+
+When the left operand ends with an `as` cast, a `<` or `<<` replacement is
+parenthesized, because otherwise the `<` would be parsed as the start of
+generic arguments: `bytes.len() as u64 > limit` becomes
+`(bytes.len() as u64) < limit`.
+
 The bitwise assignment operators `&=` and `|=` are not mutated to `^=` because in code that accumulates bits (e.g., `bitmap |= new_bits`), `|=` and `^=` produce the same result when starting from zero, making such mutations uninformative.
 
 ## Unary operators

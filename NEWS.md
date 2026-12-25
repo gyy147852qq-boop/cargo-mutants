@@ -11,6 +11,8 @@
 
 - Fixed: Apply `--re` and `--exclude-re` name filters to struct-field deletion mutants.
 
+- Fixed: Avoid generating binary-operator mutants that don't parse: `&&` in a `let` chain such as `if let Some(x) = a && b` is no longer replaced with `||`, and an `as` cast on the left of `>` or `>>` is parenthesized when the operator is replaced with `<` or `<<`, as in `(bytes.len() as u64) < limit` ([#668](https://github.com/sourcefrog/cargo-mutants/issues/668)).
+
 - Changed: A function returning a tuple whose element replacements multiply to more than 64 combinations now gets one mutant per replacement of each element, with the other elements held at their first replacement, instead of the full cartesian product. The product grows exponentially with the number of elements: a function returning `((f64, f64), (f64, f64), (f64, f64), (f64, f64), (f64, f64))` had 59049 mutants and now has 41, and a few more elements made `cargo mutants --list` run out of memory. Tuples with at most 64 combinations are unchanged.
 
 - Fixed: Shorter temporary directory names on Windows, to reduce the risk of running into the 260-character path limit.

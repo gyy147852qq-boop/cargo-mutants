@@ -431,12 +431,24 @@ impl DiscoveryVisitor<'_> {
         replacement: &TokenStream,
         genre: Genre,
     ) {
+        self.collect_mutant_with_text(span, short_replaced, replacement.to_pretty_string(), genre);
+    }
+
+    /// Record a mutant whose replacement text is given directly, rather than as
+    /// tokens to be pretty-printed.
+    fn collect_mutant_with_text(
+        &mut self,
+        span: Span,
+        short_replaced: Option<String>,
+        replacement: String,
+        genre: Genre,
+    ) {
         let mutant = Mutant::new_discovered(
             self.source_file.clone(),
             self.fn_stack.last().cloned(),
             span,
             short_replaced,
-            replacement.to_pretty_string(),
+            replacement,
             genre,
             None,
         );
@@ -792,6 +804,9 @@ impl<'ast> Visit<'ast> for DiscoveryVisitor<'_> {
         // exclude_re scope. To suppress mutants on a binary operator, place the
         // attribute on an enclosing item, mod, file, or expression
         // (call/method_call/match/struct).
+        // `let` chains (`if let Some(x) = a && b`) only accept `&&`, and the
+        // parser rejects `||` in them, so there is no `||` mutant to generate.
+        let in_let_chain = is_let_chain(&i.left) || is_let_chain(&i.right);
         let replacements = match i.op {
             // We don't generate `<=` from `==` because it can too easily go
             // wrong with unsigned types compared to 0.
@@ -801,7 +816,8 @@ impl<'ast> Visit<'ast> for DiscoveryVisitor<'_> {
             // because they require parenthesis for disambiguation in many expressions.
             BinOp::Eq(_) => vec![quote! { != }],
             BinOp::Ne(_) => vec![quote! { == }],
-            BinOp::And(_) => vec![quote! { || }],
+            BinOp::And(_) if !in_let_chain => vec![quote! { || }],
+            BinOp::And(_) => Vec::new(),
             BinOp::Or(_) => vec![quote! { && }],
             BinOp::Lt(_) => vec![quote! { == }, quote! {>}, quote! { <= }],
             BinOp::Gt(_) => vec![quote! { == }, quote! {<}, quote! { >= }],
@@ -834,7 +850,25 @@ impl<'ast> Visit<'ast> for DiscoveryVisitor<'_> {
             }
         };
         for rep in replacements {
-            self.collect_mutant(i.op.span().into(), None, &rep, Genre::BinaryOperator);
+            let rep_text = rep.to_string();
+            if ends_with_cast(&i.left) && matches!(rep_text.as_str(), "<" | "<<") {
+                // A `<` or `<<` directly after the type of an `as` cast is parsed
+                // as the start of generic arguments, so parenthesize the cast and
+                // replace the whole expression: `x as u64 > y` becomes
+                // `(x as u64) < y`. The operands are copied from the source so
+                // their original formatting is kept.
+                let left_text = Span::from(i.left.span()).extract(self.source_file.code());
+                let right_text = Span::from(i.right.span()).extract(self.source_file.code());
+                let replacement = format!("({left_text}) {rep_text} {right_text}");
+                self.collect_mutant_with_text(
+                    i.span().into(),
+                    None,
+                    replacement,
+                    Genre::BinaryOperator,
+                );
+            } else {
+                self.collect_mutant(i.op.span().into(), None, &rep, Genre::BinaryOperator);
+            }
         }
         syn::visit::visit_expr_binary(self, i);
     }
@@ -982,6 +1016,38 @@ fn function_body_span(block: &Block) -> Option<Span> {
         start: block.stmts.first()?.span().start().into(),
         end: block.stmts.last()?.span().end().into(),
     })
+}
+
+/// Is this expression a `let` expression, or a chain of them joined by `&&`?
+///
+/// `let` expressions can only appear as top-level conjuncts of the condition
+/// of an `if` or `while`, as in `if let Some(x) = a && b`, so only `&&` is
+/// descended into.
+fn is_let_chain(expr: &Expr) -> bool {
+    match expr {
+        Expr::Let(_) => true,
+        Expr::Binary(expr_binary) if matches!(expr_binary.op, BinOp::And(_)) => {
+            is_let_chain(&expr_binary.left) || is_let_chain(&expr_binary.right)
+        }
+        _ => false,
+    }
+}
+
+/// Does this expression, used as the left operand of a binary operator, end
+/// with an `as` cast?
+///
+/// A `<` or `<<` immediately after the type of a cast is parsed as the start
+/// of generic arguments rather than as a comparison or shift, as in
+/// `bytes.len() as u64 < limit`. Such a left operand has to be parenthesized
+/// in the replacement.
+fn ends_with_cast(expr: &Expr) -> bool {
+    match expr {
+        Expr::Cast(_) => true,
+        // e.g. `a + b as u64`: the cast is on the right because `as` binds
+        // more tightly than binary operators.
+        Expr::Binary(expr_binary) => ends_with_cast(&expr_binary.right),
+        _ => false,
+    }
 }
 
 /// Find a new source file referenced by a `mod` statement.
@@ -1868,6 +1934,104 @@ mod test {
         assert_eq!(
             mutate_expr("a ^ b"),
             &["replace ^ with |", "replace ^ with &"]
+        );
+    }
+
+    #[test]
+    fn no_or_mutant_in_let_chain() {
+        assert_eq!(
+            mutate_expr("if let Some(x) = a && b { }"),
+            [] as [String; 0]
+        );
+        assert_eq!(
+            mutate_expr("if b && let Some(x) = a { }"),
+            [] as [String; 0]
+        );
+        assert_eq!(
+            mutate_expr("while let Some(x) = a && b { }"),
+            [] as [String; 0]
+        );
+        // `&&` that is not part of a let chain is still mutated to `||`.
+        assert_eq!(mutate_expr("if a && b { }"), &["replace && with ||"]);
+        assert_eq!(
+            mutate_expr("if let Some(x) = a && (b || c) { }"),
+            &["replace || with &&"]
+        );
+        // `&&` nested inside a parenthesized subexpression is not part of the chain.
+        assert_eq!(
+            mutate_expr("if let Some(x) = a && (b && c) { }"),
+            &["replace && with ||"]
+        );
+    }
+
+    #[test]
+    fn cast_on_the_left_is_parenthesized_for_less_than() {
+        assert_eq!(
+            mutate_expr("bytes.len() as u64 > limit"),
+            &[
+                "replace > with ==",
+                "replace bytes.len() as u64 > limit with (bytes.len() as u64) < limit",
+                "replace > with >=",
+            ]
+        );
+        assert_eq!(
+            mutate_expr("bytes.len() as u64 >= limit"),
+            &["replace bytes.len() as u64 >= limit with (bytes.len() as u64) < limit"]
+        );
+        assert_eq!(
+            mutate_expr("a + b as u64 > limit"),
+            &[
+                "replace > with ==",
+                "replace a + b as u64 > limit with (a + b as u64) < limit",
+                "replace > with >=",
+                "replace + with -",
+                "replace + with *",
+            ]
+        );
+        assert_eq!(
+            mutate_expr("bytes.len() as u64 >> 2"),
+            &["replace bytes.len() as u64 >> 2 with (bytes.len() as u64) << 2"]
+        );
+    }
+
+    #[test]
+    fn no_extra_parentheses_around_cast() {
+        assert_eq!(
+            mutate_expr("(bytes.len() as u64) > limit"),
+            &["replace > with ==", "replace > with <", "replace > with >="]
+        );
+        assert_eq!(
+            mutate_expr("bytes.len() as u64 == limit"),
+            &["replace == with !="]
+        );
+        assert_eq!(
+            mutate_expr("bytes.len() as u64 <= limit"),
+            &["replace <= with >"]
+        );
+        // A cast on the right of the operator needs no parentheses.
+        assert_eq!(
+            mutate_expr("limit > bytes.len() as u64"),
+            &["replace > with ==", "replace > with <", "replace > with >=",]
+        );
+    }
+
+    #[test]
+    fn long_cast_comparison_mutant_name_is_one_line() {
+        let mutants = mutate_expr(
+            r#"
+            if bytes
+                .len() as u64
+                > limit
+            { }
+            "#,
+        );
+        assert_eq!(
+            mutants,
+            &[
+                "replace > with ==",
+                "replace bytes .len() as u64 > limit with (bytes .len() as u64) < limit",
+                "replace > with >=",
+            ]
         );
     }
 

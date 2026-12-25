@@ -252,10 +252,10 @@ impl Mutant {
                 } else {
                     v.push(s("replace "));
                 }
-                v.push(s(self.original_text()).yellow());
+                v.push(s(squash_lines(&self.original_text())).yellow());
                 if !self.replacement.is_empty() {
                     v.push(s(" with "));
-                    v.push(s(&self.replacement).bright().yellow());
+                    v.push(s(squash_lines(&self.replacement)).bright().yellow());
                 }
             }
         }
